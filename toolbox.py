@@ -156,6 +156,7 @@ from toolbox_app.kit.ocrkit import (
     ocr_llm_ready, load_ocr_settings, save_ocr_settings, run_translate_ocr,
 )
 from toolbox_app.kit import llmkit
+from toolbox_app.kit.jsonfix import JsonFixError, repair as jsonfix_repair
 from toolbox_app.kit.s3kit import (
     load_s3_settings, save_s3_settings, s3_test, s3_make_bucket, s3_list_buckets,
     s3_put_object, s3_list_objects, s3_get_object_bytes,
@@ -492,8 +493,11 @@ class _WrapItemDelegate(QStyledItemDelegate):
             return QSize(60, 22)
         view = self._view or opt.widget
         indent = view.indentation() if view is not None else 16
-        # 与绘制时一致：扣掉层级缩进，避免算出来的行数比实际少、末行被裁
-        width = max(60, self._col_width(view, option, index) - indent * self._depth(index))
+        # 与绘制时一致：扣掉层级缩进，避免算出来的行数比实际少、末行被裁。
+        # 缩进只对第 0 列（字段）生效；值列要是也按层级扣宽度，深层节点的值会被
+        # 挤成两行，整行被撑高，展开箭头就跟文字错开一行。
+        depth = self._depth(index) if index.column() == 0 else 0
+        width = max(60, self._col_width(view, option, index) - indent * depth)
         _, height = self._make_layout(text, opt.font, width)
         fm = QFontMetrics(opt.font)
         return QSize(max(60, fm.horizontalAdvance(text[:20]) + 24), int(height) + 9)
@@ -511,7 +515,7 @@ class _WrapItemDelegate(QStyledItemDelegate):
         rect = rect.adjusted(3, 2, -3, -2)
         if rect.width() <= 8:
             return
-        layout, _ = self._make_layout(text, opt.font, rect.width())
+        layout, total = self._make_layout(text, opt.font, rect.width())
         painter.save()
         painter.setClipRect(rect)
         if opt.state & QStyle.State_Selected:
@@ -525,7 +529,10 @@ class _WrapItemDelegate(QStyledItemDelegate):
             else:
                 color = opt.palette.color(QPalette.Text)
         painter.setPen(QPen(color))
-        layout.draw(painter, QPointF(rect.left(), rect.top()))
+        # 文本竖着居中：行高按「文本高 + 余量」算，若仍从顶部开始画，文字会比
+        # 展开箭头（系统按行中线画的）高出一截，看着就是「箭头和文字不在一行」。
+        y = rect.top() + max(0.0, (rect.height() - total) / 2.0)
+        layout.draw(painter, QPointF(rect.left(), y))
         painter.restore()
 
 
@@ -615,6 +622,26 @@ class JsonInputEdit(QPlainTextEdit):
                 f.write(line)
         except OSError:
             pass
+
+
+class _JsonRepairWorker(QThread):
+    """JSON 修复要调网络接口，扔后台线程，别把窗口卡住。"""
+
+    done = pyqtSignal(str, str, str)      # (修好的文本, 来源 local/llm, 错误信息)
+
+    def __init__(self, text, error):
+        super().__init__()
+        self.text = text
+        self.error = error
+
+    def run(self):
+        try:
+            fixed, source = jsonfix_repair(self.text, self.error)
+            self.done.emit(fixed, source, "")
+        except JsonFixError as exc:
+            self.done.emit("", "", str(exc))
+        except Exception as exc:                 # 网络、编码之类的兜底
+            self.done.emit("", "", "修复失败：%s" % exc)
 
 
 class JsonFormatterWindow(QMainWindow):
@@ -1065,6 +1092,26 @@ class JsonFormatterWindow(QMainWindow):
 
         right_layout.addWidget(stack)
 
+        # 解析失败时才冒出来的修复条：本地规则先修，修不动再让大模型动手
+        fix_bar = QWidget()
+        fix_layout = QHBoxLayout(fix_bar)
+        fix_layout.setContentsMargins(0, 0, 0, 0)
+        fix_layout.setSpacing(8)
+        fix_hint = QLabel("语法错误：可以让本地规则或大模型试着修好。")
+        fix_hint.setWordWrap(False)
+        fix_hint.setStyleSheet("color: #B26A00; font-size: 12px;")
+        fix_layout.addWidget(fix_hint, 1)
+        fix_btn = QPushButton("修复 JSON")
+        fix_btn.setFixedHeight(28)
+        fix_btn.setCursor(QCursor(Qt.PointingHandCursor))
+        fix_btn.setStyleSheet(_primary_btn())
+        fix_btn.setToolTip("先用本地规则补（去注释、补尾逗号、裸键加引号、True/False/None 转小写），"
+                           "补不动再发给「配置 → 大模型」里配好的接口，按调用计费。")
+        fix_btn.clicked.connect(lambda _=False, w=page: self.do_fix_json(self._pages.get(w)))
+        fix_layout.addWidget(fix_btn)
+        fix_bar.hide()
+        right_layout.addWidget(fix_bar)
+
         splitter.addWidget(left_widget)
         splitter.addWidget(right_widget)
         splitter.setSizes([450, 450])
@@ -1073,7 +1120,9 @@ class JsonFormatterWindow(QMainWindow):
 
         info = {"widget": page, "input": input_text, "tree": tree, "stack": stack,
                 "text": text_out, "search": search_input, "formatted": None,
-                "parsed": None, "nodes": 0}
+                "parsed": None, "nodes": 0, "error": None,
+                "fix_bar": fix_bar, "fix_btn": fix_btn, "fix_hint": fix_hint,
+                "fix_worker": None}
         tree.itemExpanded.connect(self._on_tree_expanded)
         self._pages[page] = info
         return info
@@ -1471,7 +1520,12 @@ class JsonFormatterWindow(QMainWindow):
         viewport = tree.viewport().width()
         avail = viewport if viewport > 80 else 520
         # 先把宽度让给字段列，只给值列留 150px（值列本来就会换行）；实在放不下才折行
-        tree.setColumnWidth(0, int(max(180, min(widest, avail - 150))))
+        width = int(max(180, min(widest, avail - 150)))
+        if tree.columnWidth(0) != width:
+            tree.setColumnWidth(0, width)
+            # 列宽变了要重算行高：QTreeView 会把早先按窄列宽算出的「两行」行高缓存住，
+            # 不重排的话这些行就一直偏高，展开箭头（按行中线画）看着就和文字错开。
+            tree.doItemsLayout()
 
     def _preview_title(self, data):
         if isinstance(data, dict):
@@ -1500,6 +1554,7 @@ class JsonFormatterWindow(QMainWindow):
             page["formatted"] = None
             page["nodes"] = 0
             page["stack"].setCurrentIndex(0)
+            self._reset_fix_bar(page)
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         QApplication.processEvents()          # 先把等待光标画出来，别让人以为死掉
@@ -1513,13 +1568,19 @@ class JsonFormatterWindow(QMainWindow):
                 page["nodes"] = 0
                 page["stack"].setCurrentIndex(1)
                 page["text"].setPlainText("JSON 格式错误:\n%s" % e)
+                page["error"] = str(e)
+                self._show_fix_bar(page)
                 return
             page["parsed"] = parsed
-            page["formatted"] = None          # 缩进全文等到「复制」时再生成，别白算一遍
             page["nodes"] = self._count_nodes(parsed)
             self._fill_tree(page["tree"], parsed, page)
             self._fit_key_column(page["tree"])
             page["stack"].setCurrentIndex(0)
+            # 左边输入区也跟着变成缩进后的样子，一眼能看出层级；
+            # 顺便把缩进全文存下来，后面点「复制」就不用再 dumps 一遍。
+            pretty = self._prettify_input(page, parsed, raw)
+            page["formatted"] = pretty
+            self._reset_fix_bar(page)
         finally:
             QApplication.restoreOverrideCursor()
         index = self.tabs.indexOf(page["widget"])
@@ -1528,6 +1589,36 @@ class JsonFormatterWindow(QMainWindow):
             if preview:
                 self.tabs.setTabText(index, preview)
                 self._schedule_save()
+
+    PRETTY_INPUT_LIMIT = 2 * 1024 * 1024
+
+    def _prettify_input(self, page, parsed, raw):
+        """把缩进后的 JSON 回填到左边输入框，返回缩进全文。
+
+        超过 PRETTY_INPUT_LIMIT 的大 JSON 不回填：dumps 一遍再灌进编辑器要花好几秒，
+        这时保持原样、等点「复制」时再算更划算（返回 None 表示没生成）。
+        """
+        if len(raw) > self.PRETTY_INPUT_LIMIT:
+            return None
+        try:
+            pretty = json.dumps(parsed, indent=2, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+        if pretty == raw:      # 本来就是缩进好的，别白清一次撤销栈、也别跳光标
+            return pretty
+        edit = page["input"]
+        scroll = edit.verticalScrollBar().value()
+        cursor = edit.textCursor()
+        line, col = cursor.blockNumber(), cursor.positionInBlock()
+        edit.set_text(pretty)
+        if not edit.is_truncated():
+            doc = edit.document()
+            block = doc.findBlockByNumber(min(line, max(0, doc.blockCount() - 1)))
+            new = edit.textCursor()
+            new.setPosition(block.position() + min(col, max(0, block.length() - 1)))
+            edit.setTextCursor(new)
+        edit.verticalScrollBar().setValue(scroll)
+        return pretty
 
     @staticmethod
     def _count_nodes(data, cap=400000):
@@ -1544,6 +1635,57 @@ class JsonFormatterWindow(QMainWindow):
             elif isinstance(node, list):
                 stack.extend(node)
         return total
+
+    # ---------- 解析失败后的修复 ----------
+    FIX_HINT_DEFAULT = "语法错误：可以让本地规则或大模型试着修好。"
+
+    def _set_fix_hint(self, page, text, color):
+        hint = page.get("fix_hint")
+        if hint is not None:
+            hint.setText(text)
+            hint.setStyleSheet("color: %s; font-size: 12px;" % color)
+
+    def _show_fix_bar(self, page):
+        """解析失败时把修复条露出来，按钮恢复成可点。"""
+        bar = page.get("fix_bar")
+        if bar is None:
+            return
+        page["fix_btn"].setVisible(True)
+        page["fix_btn"].setEnabled(True)
+        self._set_fix_hint(page, self.FIX_HINT_DEFAULT, "#B26A00")
+        bar.show()
+
+    def _reset_fix_bar(self, page):
+        page["error"] = None
+        bar = page.get("fix_bar")
+        if bar is not None:
+            bar.hide()
+
+    def do_fix_json(self, page=None):
+        page = page or self._page()
+        if page is None or page.get("fix_worker") is not None:
+            return
+        page["fix_btn"].setEnabled(False)
+        self._set_fix_hint(page, "正在修：本地规则先试，补不动再请求大模型…", "#1A73E8")
+        worker = _JsonRepairWorker(page["input"].full_text(), page.get("error") or "")
+        page["fix_worker"] = worker
+        worker.done.connect(lambda fixed, source, err, p=page: self._on_fix_done(p, fixed, source, err))
+        worker.start()
+
+    def _on_fix_done(self, page, fixed, source, error):
+        page["fix_worker"] = None
+        if page.get("fix_btn") is None:
+            return
+        if error:
+            page["fix_btn"].setEnabled(True)
+            self._set_fix_hint(page, "没修成：%s" % error, "#D93025")
+            return
+        page["input"].set_text(fixed)
+        self._format_page(page)      # 成功后这里会把修复条收起来
+        page["fix_btn"].setVisible(False)
+        page["fix_bar"].show()
+        self._set_fix_hint(page, "已用%s修好并回填左侧输入框，检查无误后复制走即可。"
+                            % ("本地规则" if source == "local" else "大模型"), "#188038")
 
     def gen_sample(self):
         sample = json.dumps({
@@ -5901,9 +6043,7 @@ class LongShotSession(QObject):
     def _show_mask(self):
         if self.mask is None:
             return
-        self.mask.show()
-        self.mask.raise_()
-        self.mask.activateWindow()
+        _bring_to_front(self.mask)
         self.mask.setFocus()
         QTimer.singleShot(40, self.mask._refocus)
 
@@ -6549,6 +6689,47 @@ def _windows_force_foreground(widget):
             user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
+
+
+def _windows_take_foreground(widget):
+    """Windows：只抢前台焦点，不动窗口显示状态。
+
+    不能复用 _windows_force_foreground：里面那句 ShowWindow(SW_RESTORE) 会把已经
+    最大化的窗口还原成普通大小，从主界面再点一次入口时窗口尺寸就变了。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = int(widget.winId())
+        if user32.GetForegroundWindow() == hwnd:
+            return
+        user32.SetForegroundWindow(hwnd)
+        if user32.GetForegroundWindow() != hwnd:
+            # 模拟一次 Alt 键，系统才会把前台权限交给本进程
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _bring_to_front(win):
+    """把已经开着的窗口拉到前台。
+
+    最小化时 Qt 的 show() 不会解除最小化（Windows 上 isVisible() 一直是 True），
+    所以先清掉 WindowMinimized；最大化的窗口保持最大化，只补一次抢焦点。
+    """
+    try:
+        if win.isMinimized():
+            win.setWindowState((win.windowState() & ~Qt.WindowMinimized) | Qt.WindowActive)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+    except RuntimeError:          # 底层 C++ 对象已经销毁
+        return False
+    _windows_take_foreground(win)
+    return True
 
 
 def _raise_above_menubar(widget):
@@ -11724,9 +11905,7 @@ class MatrixRainOverlay(QWidget):
         screen = QApplication.primaryScreen().geometry()
         self.setGeometry(screen)
         self._rebuild_canvas()
-        self.show()
-        self.raise_()
-        self.activateWindow()
+        _bring_to_front(self)
         self.setFocus()
         if platform.system() == "Darwin" and QApplication.platformName() == "cocoa":
             try:
@@ -12466,6 +12645,9 @@ class _SshPubkeyPage(QWidget):
         """)
         copy_btn.clicked.connect(self.do_copy)
         header.addWidget(copy_btn)
+        # 四个按钮定宽，末尾必须垫一个弹性空隙，否则 QHBoxLayout 会把多余宽度
+        # 摊成按钮之间的间距，按钮就散开到整行中间去了。
+        header.addStretch(1)
         layout.addLayout(header)
 
         self.result_text = QTextEdit()
@@ -14201,9 +14383,7 @@ def open_translate_window(text="", parent=None, auto=False):
         _translate_window = window
     if text:
         window.set_source(text, auto=auto)
-    window.show()
-    window.raise_()
-    window.activateWindow()
+    _bring_to_front(window)
     return window
 
 
@@ -15011,9 +15191,7 @@ class ClipboardPalette(QDialog):
             # 激活是异步的，隔一小会儿再抢一次 key，否则面板仍然是「只画不接键盘」
             QTimer.singleShot(80, self._grab_keyboard)
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            _bring_to_front(self)
         self.search.setFocus()
         self._start_mouse_poll()
 
@@ -18527,9 +18705,7 @@ class S3BrowserWindow(QDialog):
 
     def _show_preview(self, dialog):
         self._preview = dialog
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
+        _bring_to_front(dialog)
 
 
 def _mac_hold_back(window, prev_pid, delays=(0, 90, 260, 600)):
@@ -19078,9 +19254,7 @@ class ToolboxWindow(QMainWindow):
         overlay.cancelled.connect(self._restore_after_long_shot)
         self._long_overlay = overlay
         overlay.destroyed.connect(self._clear_long_overlay_ref)
-        overlay.show()
-        overlay.raise_()
-        overlay.activateWindow()
+        _bring_to_front(overlay)
         overlay.setFocus()
         if _mac_is_cocoa():
             _mac_activate_app()
@@ -19105,9 +19279,7 @@ class ToolboxWindow(QMainWindow):
         status.cancel_requested.connect(session.cancel)
         self._long_status = status
         self._long_session = session
-        status.show()
-        status.raise_()
-        status.activateWindow()
+        _bring_to_front(status)
         status.setFocus()
         if _mac_is_cocoa():
             _mac_activate_app()
@@ -19126,9 +19298,7 @@ class ToolboxWindow(QMainWindow):
             return
         preview = LongShotPreview(image, message, self)
         self._long_preview = preview
-        preview.show()
-        preview.raise_()
-        preview.activateWindow()
+        _bring_to_front(preview)
 
     def _restore_after_long_shot(self):
         self._long_overlay = None
@@ -19552,9 +19722,7 @@ class ToolboxWindow(QMainWindow):
     def show_clipboard_history(self):
         if self.clip_window is None:
             self.clip_window = ClipboardHistoryWindow()
-        self.clip_window.show()
-        self.clip_window.raise_()
-        self.clip_window.activateWindow()
+        _bring_to_front(self.clip_window)
         self.clip_window.capture_now()
 
     def translate_selection_or_clipboard(self):
@@ -19617,76 +19785,63 @@ class ToolboxWindow(QMainWindow):
         if self.s3_window is None:
             self.s3_window = S3BrowserWindow()
             self.s3_window.settings_requested.connect(lambda: self.show_settings("对象存储"))
-        self.s3_window.show()
-        self.s3_window.raise_()
-        self.s3_window.activateWindow()
+        _bring_to_front(self.s3_window)
         self.s3_window.load_buckets(select=self.s3_window._bucket)
 
     def show_json_format(self):
         if self.json_format_window is None:
             self.json_format_window = JsonFormatterWindow()
-        self.json_format_window.show()
-        self.json_format_window.activateWindow()
+        _bring_to_front(self.json_format_window)
 
     def show_data_format(self):
         if self.data_format_window is None:
             self.data_format_window = DataFormatWindow()
-        self.data_format_window.show()
-        self.data_format_window.activateWindow()
+        _bring_to_front(self.data_format_window)
 
     def show_codec(self):
         if self.codec_window is None:
             self.codec_window = CodecWindow()
-        self.codec_window.show()
-        self.codec_window.activateWindow()
+        _bring_to_front(self.codec_window)
 
     def show_hash(self):
         if self.hash_window is None:
             self.hash_window = HashWindow()
-        self.hash_window.show()
-        self.hash_window.activateWindow()
+        _bring_to_front(self.hash_window)
 
     def show_crypto(self):
         if self.crypto_window is None:
             self.crypto_window = CryptoWindow()
-        self.crypto_window.show()
-        self.crypto_window.activateWindow()
+        _bring_to_front(self.crypto_window)
 
     def show_regex(self):
         if self.regex_window is None:
             self.regex_window = RegexWindow()
-        self.regex_window.show()
-        self.regex_window.activateWindow()
+        _bring_to_front(self.regex_window)
 
     def show_text_tool(self):
         if self.text_tool_window is None:
             self.text_tool_window = TextToolWindow()
-        self.text_tool_window.show()
-        self.text_tool_window.activateWindow()
+        _bring_to_front(self.text_tool_window)
 
     def show_generator(self):
         if self.generator_window is None:
             self.generator_window = GeneratorWindow()
-        self.generator_window.show()
-        self.generator_window.activateWindow()
+        _bring_to_front(self.generator_window)
 
     def show_number_convert(self):
         if self.number_convert_window is None:
             self.number_convert_window = NumberConvertWindow()
-        self.number_convert_window.show()
-        self.number_convert_window.activateWindow()
+        _bring_to_front(self.number_convert_window)
 
     def show_divmod(self):
         if self.divmod_window is None:
             self.divmod_window = DivModWindow()
-        self.divmod_window.show()
-        self.divmod_window.activateWindow()
+        _bring_to_front(self.divmod_window)
 
     def show_color(self):
         if self.color_window is None:
             self.color_window = ColorWindow()
-        self.color_window.show()
-        self.color_window.activateWindow()
+        _bring_to_front(self.color_window)
 
     def show_screen_pick(self):
         """全屏取色：启动器已去掉入口，方法保留（截屏取色与内部调用仍依赖这套放大镜逻辑）。"""
@@ -19723,70 +19878,59 @@ class ToolboxWindow(QMainWindow):
     def show_config(self):
         if self.config_window is None:
             self.config_window = ConfigWindow()
-        self.config_window.show()
-        self.config_window.activateWindow()
+        _bring_to_front(self.config_window)
 
     def show_dev_reference(self):
         if self.dev_reference_window is None:
             self.dev_reference_window = DeveloperReferenceWindow()
-        self.dev_reference_window.show()
-        self.dev_reference_window.activateWindow()
+        _bring_to_front(self.dev_reference_window)
 
     def show_adb(self):
         if self.adb_window is None:
             self.adb_window = AdbWindow()
-        self.adb_window.show()
-        self.adb_window.activateWindow()
+        _bring_to_front(self.adb_window)
 
     def show_mortgage(self):
         if self.mortgage_window is None:
             self.mortgage_window = MortgageWindow()
-        self.mortgage_window.show()
-        self.mortgage_window.activateWindow()
+        _bring_to_front(self.mortgage_window)
 
     def show_chmod(self):
         if self.chmod_window is None:
             self.chmod_window = ChmodWindow()
-        self.chmod_window.show()
-        self.chmod_window.activateWindow()
+        _bring_to_front(self.chmod_window)
 
     def show_datetime(self):
         if self.datetime_window is None:
             self.datetime_window = DateTimeWindow()
-        self.datetime_window.show()
-        self.datetime_window.activateWindow()
+        _bring_to_front(self.datetime_window)
 
     def show_reminder(self):
         if self.reminder_window is None:
             self.reminder_window = ReminderWindow(self.reminder_engine)
         self.reminder_window.refresh()
-        self.reminder_window.show()
-        self.reminder_window.activateWindow()
+        _bring_to_front(self.reminder_window)
 
     def show_unit_convert(self):
         if self.unit_window is None:
             self.unit_window = UnitConvertWindow()
-        self.unit_window.show()
-        self.unit_window.activateWindow()
+        _bring_to_front(self.unit_window)
 
 
     def show_cron(self):
         if self.cron_window is None:
             self.cron_window = CronWindow()
-        self.cron_window.show()
-        self.cron_window.activateWindow()
+        _bring_to_front(self.cron_window)
 
     def show_image_tool(self):
         if self.image_window is None:
             self.image_window = ImageToolWindow()
-        self.image_window.show()
-        self.image_window.activateWindow()
+        _bring_to_front(self.image_window)
 
     def show_network(self):
         if self.network_window is None:
             self.network_window = NetworkDiagnosticsWindow()
-        self.network_window.show()
-        self.network_window.activateWindow()
+        _bring_to_front(self.network_window)
 
     def filter_tools(self):
         """根据搜索框内容过滤工具按钮，匹配工具名称、内部功能和拼音。"""
@@ -20194,9 +20338,7 @@ class ToolboxWindow(QMainWindow):
     def show_section_order(self):
         if self.section_order_window is None:
             self.section_order_window = SectionOrderWindow(self)
-        self.section_order_window.show()
-        self.section_order_window.raise_()
-        self.section_order_window.activateWindow()
+        _bring_to_front(self.section_order_window)
 
     def show_settings(self, tab=None):
         if self.settings_window is None:
@@ -20206,9 +20348,7 @@ class ToolboxWindow(QMainWindow):
                 if self.settings_window.tabs.tabText(index) == tab:
                     self.settings_window.tabs.setCurrentIndex(index)
                     break
-        self.settings_window.show()
-        self.settings_window.raise_()
-        self.settings_window.activateWindow()
+        _bring_to_front(self.settings_window)
 
     def _open_cache_dir(self):
         """打开缓存目录。"""

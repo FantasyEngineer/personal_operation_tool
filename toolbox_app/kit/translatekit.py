@@ -217,6 +217,18 @@ def _ask(system, user, settings, timeout=None):
         raise TranslateError("接口返回格式不认识：%s" % json.dumps(reply, ensure_ascii=False)[:200])
 
 
+def ask_llm(system, user, settings=None, timeout=None):
+    """单轮对话请求，只返回纯文本回复。
+
+    给「JSON 修复」这类小工具复用：接口三件套与翻译、大模型识别共用同一份配置，
+    不用各自再抄一遍鉴权和报错处理。
+    """
+    settings = settings or load_settings()
+    if not ready(settings):
+        raise TranslateError("还没配置接口：点「设置」填接口地址、模型和 API Key")
+    return _ask(system, user, settings, timeout)
+
+
 _LINES_SYSTEM = ("你是截图翻译引擎。用户会给出带序号的若干行文本，请把每一行翻译成%s。"
                  "严格按「序号. 译文」逐行输出，行数、序号必须与输入完全一致，"
                  "不要合并、不要拆行、不要加任何解释；原文已是%s的行原样输出。")
