@@ -10,9 +10,6 @@ import subprocess
 from PyQt5.QtCore import QPoint, QPointF, QRect
 from PyQt5.QtWidgets import QApplication
 
-# Windows 资源管理器“显示/隐藏”开关所在的注册表子键（HKCU 下）
-WIN_ADVANCED_SUBKEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
-
 
 def win_no_console():
     """Windows: keep console from flashing when spawning child processes."""
@@ -209,21 +206,6 @@ def _mac_reactivate(pid):
     return False
 
 
-def _win_dword_get(name):
-    import winreg
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_ADVANCED_SUBKEY) as key:
-            return int(winreg.QueryValueEx(key, name)[0])
-    except OSError:
-        return None
-
-
-def _win_dword_set(name, value):
-    import winreg
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WIN_ADVANCED_SUBKEY) as key:
-        winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
-
-
 def _win_broadcast_setting(message):
     """WM_SETTINGCHANGE so open Explorer windows and shells can reload."""
     try:
@@ -233,50 +215,6 @@ def _win_broadcast_setting(message):
             HWND_BROADCAST, WM_SETTINGCHANGE, 0, message, SMTO_ABORTIFHUNG, 5000, None)
     except Exception:
         pass
-
-
-def _macos_default_read(domain, key):
-    result = subprocess.run(["defaults", "read", domain, key], capture_output=True,
-                            encoding="utf-8", errors="replace", **win_no_console())
-    if result.returncode != 0:
-        return None
-    return (result.stdout or "").strip()
-
-
-def _macos_default_write(domain, key, on):
-    subprocess.run(["defaults", "write", domain, key, "-bool", "true" if on else "false"],
-                   capture_output=True, **win_no_console())
-
-
-def _macos_restart_finder():
-    subprocess.run(["killall", "Finder"], capture_output=True, **win_no_console())
-
-
-def visibility_read(row):
-    """True/False for the current state, or None when the value was never written."""
-    if platform.system() == "Windows":
-        name, on, _off = row["win"]
-        value = _win_dword_get(name)
-        return None if value is None else value == on
-    if platform.system() == "Darwin" and row["mac"]:
-        raw = _macos_default_read(*row["mac"])
-        if raw is None:
-            return None
-        return raw in ("1", "true", "YES")
-    return None
-
-
-def visibility_write(row, on):
-    if platform.system() == "Windows":
-        name, win_on, win_off = row["win"]
-        _win_dword_set(name, win_on if on else win_off)
-        _win_broadcast_setting("Probe")
-        return "已写入注册表，资源管理器若没立刻变化，重开一个窗口即可。"
-    if platform.system() == "Darwin" and row["mac"]:
-        _macos_default_write(row["mac"][0], row["mac"][1], on)
-        _macos_restart_finder()
-        return "已写入 defaults，访达已重启。"
-    raise RuntimeError("当前系统没有对应的开关。")
 
 
 # ---- 截图用的窗口探测 ------------------------------------------------------

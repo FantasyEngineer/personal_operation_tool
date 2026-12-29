@@ -88,7 +88,7 @@ from toolbox_app.storage import (
     load_section_order, save_section_order, load_tool_order, save_tool_order,
 )
 from toolbox_app.natives import (
-    WIN_ADVANCED_SUBKEY, win_no_console, visibility_read, visibility_write,
+    win_no_console,
     _mac_cover_menu_bar, _mac_picker_nonactivating, _mac_is_cocoa,
     _mac_frontmost_pid, _mac_reactivate, _mac_activate_app,
     mac_input_access, mac_request_post_event_access,
@@ -6807,7 +6807,7 @@ class _TitlePinBadge(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
-        caption_h, per_btn = self._caption_size()
+        caption_h, per_btn = self._caption_size(host)
         self.setFixedSize(per_btn, caption_h)
         self.setToolTip("钉住窗口：始终显示在其他窗口前面")
         self._host = host
@@ -6827,29 +6827,78 @@ class _TitlePinBadge(QWidget):
         self.deleteLater()
 
     # ---------- 跟随标题栏 ----------
-    @staticmethod
-    def _caption_size():
-        """(标题栏高度, 单个系统按钮宽)，都按当前 DPI 现算。
+    def _caption_size(self, host=None):
+        """(标题栏高度, 单个系统按钮宽)，按宿主所在屏幕的 DPI 现算。
 
-        系统按钮（最小化/最大化/关闭）在 100% DPI 下每个约 46px 宽，本机 125%
-        缩放实测每格 ~58px；SM_CXSIZE 给的 46 偏小，所以用 46×缩放 推宽度。
+        系统按钮（最小化/最大化/关闭）100% 下每个约 46px，125% 屏实测 ~58px。
+        DPI 必须跟着窗口所在屏幕走：用 GetDpiForSystem 会把主屏的 120 套到 100% 的
+        副屏上，算出 58 而实际 46，徽标整体往左偏。
         """
         height, per_btn = 30, 46
         try:
             import ctypes
             user32 = ctypes.windll.user32
+            ratio = 1.0
+            if host is not None:
+                try:
+                    ratio = host.devicePixelRatioF() or 1.0
+                except Exception:
+                    ratio = 1.0
+            dpi = 96
             try:
-                dpi = int(user32.GetDpiForSystem()) or 96
+                if host is not None:
+                    dpi = int(user32.GetDpiForWindow(int(host.winId()))) or 96
+                else:
+                    dpi = int(user32.GetDpiForSystem()) or 96
             except Exception:
                 dpi = 96
-            per_btn = int(round(46 * dpi / 96.0))
+            per_btn = int(round(46 * dpi / 96.0 / ratio))
             try:
-                height = int(round(user32.GetSystemMetricsForDpi(4, dpi) or 30))  # SM_CYCAPTION
+                height = int(round((user32.GetSystemMetricsForDpi(4, dpi) or 30) / ratio))  # SM_CYCAPTION
             except Exception:
-                height = int(user32.GetSystemMetrics(4)) or 30
+                height = int(round((user32.GetSystemMetrics(4) or 30) / ratio))
         except Exception:
             pass
         return max(16, height), max(24, per_btn)
+
+    @staticmethod
+    def _win_frame_metrics(host):
+        """(右边界, 窗口顶, 标题栏高)，单位是逻辑坐标。
+
+        本机 per-monitor 缩放下 Qt 的 frameGeometry 会把顶部边框算成 0（全塞到底部），
+        照它摆徽标会掉进标题栏下方、压住内容区，所以直接问系统要可见窗口框。
+        """
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        hwnd = int(host.winId())
+        try:
+            ratio = host.devicePixelRatioF() or 1.0
+        except Exception:
+            ratio = 1.0
+        rect = wintypes.RECT()
+        got = False
+        try:
+            got = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                hwnd, 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0  # DWMWA_EXTENDED_FRAME_BOUNDS
+        except Exception:
+            got = False
+        if not got:
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        pt = wintypes.POINT(0, 0)
+        user32.ClientToScreen(hwnd, ctypes.byref(pt))
+        client_y = pt.y / ratio
+        top = rect.top / ratio
+        right = rect.right / ratio
+        screen = host.screen()
+        if screen is not None:
+            geo = screen.geometry()
+            # 最大化时系统把边框画到屏幕外（顶边可能负得比屏幕还高），以屏幕边界为准
+            if host.isMaximized() or top < geo.top():
+                top = float(geo.top())
+            right = min(right, float(geo.left() + geo.width()))
+        caption_h = client_y - top
+        return right, top, caption_h
 
     def _follow(self):
         host = self._host
@@ -6862,18 +6911,21 @@ class _TitlePinBadge(QWidget):
             if self.isVisible():
                 self.hide()
             return
-        frame = host.frameGeometry()
-        title_h, per_btn = self._caption_size()
-        top = frame.top()
-        client_top = host.geometry().top()
+        title_h, per_btn = self._caption_size(host)
+        try:
+            right, top, caption_h = self._win_frame_metrics(host)
+        except Exception:
+            frame = host.frameGeometry()
+            right, top, caption_h = frame.right() + 1, frame.top(), 0
         # 整条标题栏（含顶部缩放边框）：与系统按钮的可点范围等高
         w = per_btn
-        h = client_top - top if client_top - top >= 8 else title_h
+        h = int(round(caption_h)) if caption_h >= 8 else title_h
+        x = int(round(right - per_btn * 3 - self.SAFE_GAP - w))
+        y = int(round(top))
         if (self.width(), self.height()) != (w, h):
             self.setFixedSize(w, h)
-        x = frame.right() + 1 - per_btn * 3 - self.SAFE_GAP - w
-        if self.pos() != QPoint(x, top):
-            self.move(x, top)
+        if self.pos() != QPoint(x, y):
+            self.move(x, y)
         if not self.isVisible():
             self.show()
         self.raise_()
@@ -8143,6 +8195,54 @@ class ColorWindow(QMainWindow):
     def set_status(self, text, ok=True):
         self.status_label.setText(text)
         self.status_label.setStyleSheet("color: %s;" % ("#188038" if ok else "#D93025"))
+
+    # 剪贴板里超过这个长度就不可能只是一个颜色值，直接忽略
+    CLIP_MAX = 64
+    # 从一整段文字里把颜色抠出来：#hex、rgb()/hsl()/hsv() 调用
+    _HEX_TOKEN = re.compile(r"#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})(?![0-9a-fA-F])")
+    _FUNC_TOKEN = re.compile(r"(?:rgba?|hsla?|hsva?)\s*\([^()]*\)", re.I)
+
+    def _clip_color(self, text):
+        """从剪贴板文字里认出颜色，认不出返回 None。"""
+        if not text:
+            return None
+        text = text.strip()
+        if len(text) <= self.CLIP_MAX and self._parse(text):
+            return text
+        # 整串认不出（"这个背景用 #1A73E8 挺好"），就从文字里挑像颜色的片段
+        for pattern in (self._HEX_TOKEN, self._FUNC_TOKEN):
+            m = pattern.search(text)
+            if m and self._parse(m.group(0)):
+                return m.group(0)
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or len(line) > self.CLIP_MAX:
+                continue
+            # "ff8800是"、"ff8800 背景"：开头是 3/6 位十六进制（纯数字不猜，避免把色值当版本号）
+            m = re.match(r"([0-9a-fA-F]{3}|[0-9a-fA-F]{6})(?![0-9a-fA-F])", line)
+            if m and re.search(r"[a-fA-F]", m.group(1)):
+                candidate = "#" + m.group(1)
+                if self._parse(candidate):
+                    return candidate
+            if self._parse(line):
+                return line
+        return None
+
+    def prefill_from_clipboard(self):
+        """打开窗口时把剪贴板里像颜色的内容填进来，填了返回 True。"""
+        try:
+            text = QApplication.clipboard().text()
+        except Exception:
+            return False
+        if not text or len(text) > self.CLIP_MAX * 8:
+            return False
+        value = self._clip_color(text)
+        if not value:
+            return False
+        self.color_edit.setText(value)
+        if self._rgb is not None:
+            self.set_status("已从剪贴板填入 → %s" % self.value_edits["HEX"].text(), ok=True)
+        return True
 
     def do_clear(self):
         self.color_edit.blockSignals(True)
@@ -12434,7 +12534,7 @@ class DeveloperReferenceWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("开发速查")
+        self.setWindowTitle("命令速查")
         self._items = COMMAND_ITEMS + [(f"{code} {en}", f"{zh} · {desc}", "HTTP")
                                        for code, en, zh, desc in HTTP_STATUS_CODES]
         self.setGeometry(*tool_win_geometry())
@@ -13119,98 +13219,8 @@ class _SshConfigPage(QWidget):
             self._set_status(str(e), "#D93025")
 
 
-VISIBILITY_ROWS = (
-    {"id": "hidden", "label": "显示隐藏文件",
-     "win": ("Hidden", 1, 2), "mac": ("com.apple.finder", "AppleShowAllFiles"),
-     "note": "Windows 存注册表 HKCU\\%s\\Hidden；macOS 是 Finder 的 AppleShowAllFiles" % WIN_ADVANCED_SUBKEY},
-    {"id": "ext", "label": "显示文件扩展名",
-     "win": ("HideFileExt", 0, 1), "mac": ("NSGlobalDomain", "AppleShowAllExtensions"),
-     "note": "扩展名打开后一眼看出 report.pdf.exe"},
-    {"id": "super", "label": "显示受保护的系统文件",
-     "win": ("ShowSuperHidden", 1, 0), "mac": None,
-     "note": "仅 Windows：bootmgr、pagefile.sys 这类"},
-)
-
-
-class _VisibilityPage(QWidget):
-    """文件夹显示开关：隐藏文件、扩展名、受保护的系统文件。"""
-
-    def __init__(self):
-        super().__init__()
-        self._rows = []
-        self._loading = False
-        self.init_ui()
-        self.refresh()
-
-    def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 15, 15, 10)
-        layout.setSpacing(10)
-
-        if platform.system() not in ("Windows", "Darwin"):
-            hint = QLabel("Linux 的显示开关在各文件管理器的首选项里，本工具只提供 Windows 和 macOS。")
-            hint.setFont(QFont("PingFang SC", 12))
-            hint.setStyleSheet("color: #999999;")
-            layout.addWidget(hint)
-            layout.addStretch()
-            return
-
-        for row in VISIBILITY_ROWS:
-            if platform.system() == "Darwin" and not row["mac"]:
-                continue
-            box = QCheckBox(row["label"])
-            box.setFont(QFont("PingFang SC", 12))
-            box.setStyleSheet("QCheckBox { color: #333333; }")
-            box.toggled.connect(lambda checked, r=row, b=box: self.apply(r, b, checked))
-            layout.addWidget(box)
-            detail = QLabel("")
-            detail.setStyleSheet("color: #AAAAAA; font-size: 11px; font-family: 'PingFang SC';")
-            layout.addWidget(detail)
-            self._rows.append((row, box, detail))
-        layout.addStretch()
-
-        self.status_label = QLabel("勾选即生效，写入的都是当前用户的设置，不需要管理员权限。")
-        self.status_label.setStyleSheet("color: #999999; font-size: 12px; font-family: 'PingFang SC';")
-        layout.addWidget(self.status_label)
-
-    def _set_status(self, text, color="#999999"):
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet("color: %s; font-size: 12px; font-family: 'PingFang SC';" % color)
-
-    def refresh(self):
-        self._loading = True
-        for row, box, detail in self._rows:
-            state = visibility_read(row)
-            box.setChecked(bool(state))
-            stored = "未设置（用系统默认）" if state is None else ("已显示" if state else "已隐藏")
-            detail.setText("%s · %s" % (stored, row["note"]))
-        self._loading = False
-
-    def apply(self, row, box, checked):
-        if self._loading:
-            return
-        if platform.system() == "Darwin" and checked:
-            answer = QMessageBox.question(
-                self, "重启访达", "macOS 需要重启访达（Finder）才能看到变化，现在重启？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
-            if answer != QMessageBox.Yes:
-                self._loading = True
-                box.setChecked(False)
-                self._loading = False
-                self._set_status("已取消，未改动设置。", "#999999")
-                return
-        try:
-            message = visibility_write(row, checked)
-        except (RuntimeError, OSError) as e:
-            self._set_status("%s" % e, "#D93025")
-            self.refresh()
-            return
-        self.refresh()
-        self._set_status("%s：%s（%s）" % (row["label"], "显示" if checked else "隐藏", message), "#188038")
-
-
 class ConfigWindow(QMainWindow):
-    """环境变量、Git、镜像源、SSH、显示开关合成一个入口，每类配置一个标签。"""
+    """环境变量、Git、镜像源、SSH 合成一个入口，每类配置一个标签。"""
 
     def __init__(self):
         super().__init__()
@@ -13225,131 +13235,7 @@ class ConfigWindow(QMainWindow):
         tabs.addTab(_MirrorPage(), "镜像源")
         tabs.addTab(_SshPubkeyPage(), "SSH 密钥")
         tabs.addTab(_SshConfigPage(), "SSH 主机")
-        tabs.addTab(_VisibilityPage(), "显示开关")
         self.setCentralWidget(scroll_host(tabs))
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key_Escape:
-            self.close()
-
-
-class MortgageWindow(QMainWindow):
-    """房贷计算：等额本息 / 等额本金。"""
-
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("房贷计算器")
-        self.setGeometry(*tool_win_geometry())
-        self.setStyleSheet("QMainWindow { background: #FFFFFF; }")
-        self.init_ui()
-
-    def init_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(15, 15, 15, 10)
-        layout.setSpacing(10)
-
-        form = QGridLayout()
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(10)
-        self.amount_input = QLineEdit()
-        self.amount_input.setPlaceholderText("如: 100")
-        self.rate_input = QLineEdit()
-        self.rate_input.setPlaceholderText("如: 3.6")
-        self.years_input = QLineEdit()
-        self.years_input.setPlaceholderText("如: 30")
-        for edit in (self.amount_input, self.rate_input, self.years_input):
-            edit.setStyleSheet(_lineedit_style())
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["等额本息", "等额本金"])
-        self.mode_combo.setStyleSheet(_combo_style())
-
-        rows = [("贷款金额(万元)", self.amount_input),
-                ("年利率(%)", self.rate_input),
-                ("贷款年限(年)", self.years_input),
-                ("还款方式", self.mode_combo)]
-        for i, (label, widget) in enumerate(rows):
-            form.addWidget(QLabel(label), i, 0)
-            form.addWidget(widget, i, 1)
-        form.setColumnStretch(1, 1)
-        layout.addLayout(form)
-
-        btn_row = QHBoxLayout()
-        calc_btn = QPushButton("计算")
-        calc_btn.setFixedSize(70, 30)
-        calc_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        calc_btn.setStyleSheet(_primary_btn())
-        calc_btn.clicked.connect(self.do_calc)
-        btn_row.addWidget(calc_btn)
-
-        clear_btn = QPushButton("清空")
-        clear_btn.setFixedSize(70, 30)
-        clear_btn.setCursor(QCursor(Qt.PointingHandCursor))
-        clear_btn.setStyleSheet(_secondary_btn())
-        clear_btn.clicked.connect(self.do_clear)
-        btn_row.addWidget(clear_btn)
-        btn_row.addStretch()
-        layout.addLayout(btn_row)
-
-        result_label = QLabel("计算结果")
-        result_label.setFont(QFont("PingFang SC", 12, QFont.Bold))
-        result_label.setStyleSheet("color: #333333;")
-        layout.addWidget(result_label)
-
-        self.result_text = QTextEdit()
-        self.result_text.setReadOnly(True)
-        self.result_text.setStyleSheet(_output_style())
-        layout.addWidget(self.result_text)
-
-    def do_calc(self):
-        try:
-            principal = float(self.amount_input.text().strip()) * 10000
-            rate = float(self.rate_input.text().strip()) / 100
-            years = float(self.years_input.text().strip())
-        except ValueError:
-            self.result_text.setPlainText("请输入有效数字")
-            return
-        if principal <= 0 or years <= 0 or rate < 0:
-            self.result_text.setPlainText("贷款金额和年限需大于 0，年利率不能为负")
-            return
-
-        n = int(round(years * 12))
-        monthly_rate = rate / 12
-        base_monthly = principal / n
-        lines = ["贷款本金: %s 元" % format(principal, ",.2f"),
-                 "年利率: %s%%   期数: %d 期" % (format(rate * 100, ".4g"), n)]
-
-        if self.mode_combo.currentIndex() == 0:
-            if monthly_rate == 0:
-                monthly = base_monthly
-            else:
-                factor = (1 + monthly_rate) ** n
-                monthly = principal * monthly_rate * factor / (factor - 1)
-            total = monthly * n
-            lines += ["每月还款: %s 元" % format(monthly, ",.2f"),
-                      "还款总额: %s 元" % format(total, ",.2f"),
-                      "利息总额: %s 元" % format(total - principal, ",.2f")]
-        else:
-            if monthly_rate == 0:
-                first = last = base_monthly
-                interest = 0.0
-            else:
-                first = base_monthly + principal * monthly_rate
-                last = base_monthly * (1 + monthly_rate)
-                interest = principal * monthly_rate * (n + 1) / 2
-            lines += ["首月还款: %s 元（每月递减 %s 元）" % (
-                          format(first, ",.2f"), format(base_monthly * monthly_rate, ",.2f")),
-                      "末月还款: %s 元" % format(last, ",.2f"),
-                      "还款总额: %s 元" % format(principal + interest, ",.2f"),
-                      "利息总额: %s 元" % format(interest, ",.2f")]
-
-        self.result_text.setPlainText("\n".join(lines))
-
-    def do_clear(self):
-        for edit in (self.amount_input, self.rate_input, self.years_input):
-            edit.clear()
-        self.result_text.setPlainText("")
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:
@@ -15340,12 +15226,11 @@ TOOL_TIPS = {
     "文本工具": "页签：处理与统计（排序 · 去重 · uniq -c · 命名风格 · 合并拆分 · SQL IN · 选区实时统计 · 编码字节 · 不可见字符）/ 文本对比（行内高亮 · 忽略空白/大小写 · 差异跳转 · unified diff）",
     "Cron 表达式": "页签：执行计划 / 书写规范",
     "哈希计算": "页签：文本哈希 / 文件哈希（MD5 / SHA1 / SHA256 / SHA512）",
-    "开发速查": "分类：Docker / Linux / SSH / Vim / Windows / Git / ADB（安卓调试）/ Nginx 命令速查 / HTTP 状态码 · 统一搜索 · 点击复制",
+    "命令速查": "分类：Docker / Linux / SSH / Vim / Windows / Git / ADB（安卓调试）/ Nginx 命令速查 / HTTP 状态码 · 统一搜索 · 点击复制",
     "ADB 调试": "功能：检测手机连接 · 无线连接 / 配对 · 安装 APK · 卸载应用 · 触发手机调试授权弹窗 · 日志输出 · 首次使用自动下载 Google 官方 platform-tools",
     "chmod 权限": "功能：八进制 ↔ 符号表示互转，可视化 9 个权限位",
     "日期时间": "页签：时间戳转换（秒/毫秒/微秒/纳秒自动识别 · ISO 8601 / RFC 2822 / 自定义格式）/ 日期计算（间隔 · 工作日 · 加减）/ 时区转换（夏令时）",
     "提醒事项": "功能：定时弹框提醒（如上下班打卡）· 每天 / 工作日 / 每 N 天·周·月 / 仅一次 · 新建与修改 · 稍后再提醒 · 提示音",
-    "房贷计算器": "功能：等额本息 / 等额本金",
     "图片处理": "页签：转 Base64 / 格式转换 / 缩放压缩",
     "文字雨": "功能：桌面字符雨特效，开启时自动防黑屏（开关）",
     "对象存储": "功能：连自己的 MinIO · 列桶与目录、上传/下载、预览、复制直链、删除 · 配置与密钥只存本机",
@@ -15427,24 +15312,24 @@ PINYIN_MAP = {
     "hash": ["哈希计算"],
     "md5": ["哈希计算"],
     "sha": ["哈希计算"],
-    "mingling": ["开发速查"],
-    "kaifa": ["开发速查"],
-    "sucha": ["开发速查"],
-    "docker": ["开发速查"],
-    "linux": ["开发速查"],
-    "ssh": ["开发速查", "配置"],
-    "vim": ["开发速查"],
-    "windows": ["开发速查"],
-    "git": ["开发速查", "配置"],
-    "http": ["开发速查"],
-    "adb": ["ADB 调试", "开发速查"],
-    "nginx": ["开发速查"],
-    "fuwuqi": ["开发速查"],
-    "android": ["ADB 调试", "开发速查"],
-    "anzhuo": ["ADB 调试", "开发速查"],
-    "shouji": ["ADB 调试", "开发速查"],
+    "mingling": ["命令速查"],
+    "kaifa": ["命令速查"],
+    "sucha": ["命令速查"],
+    "docker": ["命令速查"],
+    "linux": ["命令速查"],
+    "ssh": ["命令速查", "配置"],
+    "vim": ["命令速查"],
+    "windows": ["命令速查"],
+    "git": ["命令速查", "配置"],
+    "http": ["命令速查"],
+    "adb": ["ADB 调试", "命令速查"],
+    "nginx": ["命令速查"],
+    "fuwuqi": ["命令速查"],
+    "android": ["ADB 调试", "命令速查"],
+    "anzhuo": ["ADB 调试", "命令速查"],
+    "shouji": ["ADB 调试", "命令速查"],
     "tiaoshi": ["ADB 调试"],
-    "zhuangtai": ["开发速查"],
+    "zhuangtai": ["命令速查"],
     "chmod": ["chmod 权限"],
     "quanxian": ["chmod 权限"],
     "riqi": ["日期时间"],
@@ -15457,7 +15342,6 @@ PINYIN_MAP = {
     "daka": ["提醒事项"],
     "shangban": ["提醒事项"],
     "xiaban": ["提醒事项"],
-    "fangdai": ["房贷计算器"],
     "tupian": ["图片处理"],
     "wenziyu": ["文字雨"],
     "yu": ["文字雨"],
@@ -18808,7 +18692,6 @@ class ToolboxWindow(QMainWindow):
         self.network_window = None
         self.dev_reference_window = None
         self.adb_window = None
-        self.mortgage_window = None
         self.chmod_window = None
         self.clip_window = None
         self.datetime_window = None
@@ -18958,15 +18841,14 @@ class ToolboxWindow(QMainWindow):
             "提醒事项": self.show_reminder
         })
 
-        self.create_section("数值计算", ["数字转换", "单位转换", "商余计算", "房贷计算器"], {
+        self.create_section("数值计算", ["数字转换", "单位转换", "商余计算"], {
             "数字转换": self.show_number_convert,
             "单位转换": self.show_unit_convert,
-            "商余计算": self.show_divmod,
-            "房贷计算器": self.show_mortgage
+            "商余计算": self.show_divmod
         })
 
-        self.create_section("开发辅助", ["开发速查", "ADB 调试", "chmod 权限", "颜色转换", "生成器"], {
-            "开发速查": self.show_dev_reference,
+        self.create_section("开发辅助", ["命令速查", "ADB 调试", "chmod 权限", "颜色转换", "生成器"], {
+            "命令速查": self.show_dev_reference,
             "ADB 调试": self.show_adb,
             "chmod 权限": self.show_chmod,
             "颜色转换": self.show_color,
@@ -19841,6 +19723,7 @@ class ToolboxWindow(QMainWindow):
     def show_color(self):
         if self.color_window is None:
             self.color_window = ColorWindow()
+        self.color_window.prefill_from_clipboard()
         _bring_to_front(self.color_window)
 
     def show_screen_pick(self):
@@ -19889,11 +19772,6 @@ class ToolboxWindow(QMainWindow):
         if self.adb_window is None:
             self.adb_window = AdbWindow()
         _bring_to_front(self.adb_window)
-
-    def show_mortgage(self):
-        if self.mortgage_window is None:
-            self.mortgage_window = MortgageWindow()
-        _bring_to_front(self.mortgage_window)
 
     def show_chmod(self):
         if self.chmod_window is None:

@@ -177,7 +177,6 @@ def load_tool_order():
     moved = {
         ("开发工具", "Cron 表达式"): "时间与日程",
         ("开发工具", "取色器"): "系统与桌面",
-        ("其他", "房贷计算器"): "数值计算",
     }
     order = {}
     for category, names in data.items():
