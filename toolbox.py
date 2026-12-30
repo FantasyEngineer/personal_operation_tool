@@ -7355,6 +7355,169 @@ class LockScreenOverlay(QWidget):
             self._on_unlock()
 
 
+def _win_power_request_begin(reason):
+    """申请「系统与显示都不要睡」，返回 PowerRequest 句柄；失败返回 None。
+
+    PowerSetRequest 是句柄级的（进程级），不会被别处调用的 SetThreadExecutionState
+    顶掉，而 SetThreadExecutionState 只认最后一次调用——这正是锁屏被睡掉的原因。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class POWER_REQUEST_CONTEXT(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG),
+                        ("Flags", wintypes.ULONG),
+                        ("SimpleReasonString", wintypes.LPCWSTR)]
+
+        # 这三个函数由 Kernel32 导出（不是 powrprof.dll）
+        kernel32 = ctypes.WinDLL("kernel32.dll")
+        kernel32.PowerCreateRequest.restype = wintypes.HANDLE
+        kernel32.PowerCreateRequest.argtypes = [ctypes.POINTER(POWER_REQUEST_CONTEXT)]
+        kernel32.PowerSetRequest.restype = wintypes.BOOL
+        kernel32.PowerSetRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+
+        ctx = POWER_REQUEST_CONTEXT()
+        ctx.Version = 0      # POWER_REQUEST_CONTEXT_VERSION
+        ctx.Flags = 0x1      # POWER_REQUEST_CONTEXT_SIMPLE_STRING
+        ctx.SimpleReasonString = reason
+        handle = kernel32.PowerCreateRequest(ctypes.byref(ctx))
+        if not handle:
+            return None
+        # 1 = PowerRequestSystemRequired，0 = PowerRequestDisplayRequired
+        if not kernel32.PowerSetRequest(handle, 1):
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+            return None
+        # 显示请求失败不影响系统不睡，继续用
+        kernel32.PowerSetRequest(handle, 0)
+        return handle
+    except Exception:
+        return None
+
+
+def _win_power_request_end(handle):
+    """释放电源请求句柄。"""
+    if not handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # 这三个函数由 Kernel32 导出
+        kernel32 = ctypes.WinDLL("kernel32.dll")
+        kernel32.PowerClearRequest.restype = wintypes.BOOL
+        kernel32.PowerClearRequest.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        for kind in (1, 0):
+            try:
+                kernel32.PowerClearRequest(handle, kind)
+            except Exception:
+                pass
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def _win_thread_execution_state(active):
+    """线程级兜底：PowerRequest 意外失效时至少这一层还按着。"""
+    try:
+        import ctypes
+
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        ES_DISPLAY_REQUIRED = 0x00000002
+        flags = ES_CONTINUOUS
+        if active:
+            flags |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        return bool(ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags)))
+    except Exception:
+        return False
+
+
+class SystemAwakeGuard(QObject):
+    """进程级防休眠闸门，多路需求合并。
+
+    SetThreadExecutionState 有两个坑：只作用于调用线程，且每次调用都整体替换该线程的
+    状态。以前「防黑屏」「文字雨」「模拟锁屏」各写各的，后写的一路会把前一路申请的
+    ES_SYSTEM_REQUIRED 一起抹掉，于是锁屏开着系统照样按空闲超时进入待机。
+    现在统一到这里：只要还有任何一路需要，就同时按住系统与显示（PowerRequest 句柄级
+    为主，线程状态兜底并定时重申），全部撤销才放开。
+    """
+
+    REASSERT_MS = 15000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._wants = set()
+        self._handle = None
+        self._thread_on = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.REASSERT_MS)
+        self._timer.timeout.connect(self._reassert)
+
+    def wants(self):
+        return sorted(self._wants)
+
+    def is_active(self):
+        return bool(self._wants)
+
+    def set_want(self, key, on):
+        """登记/撤销一路需求：key 如 "lock"、"awake"。"""
+        if on:
+            self._wants.add(key)
+        else:
+            self._wants.discard(key)
+        if self._wants:
+            self._start()
+        else:
+            self._stop()
+
+    def _start(self):
+        if platform.system() != "Windows":
+            return
+        if self._handle is None:
+            self._handle = _win_power_request_begin("系统工具箱：模拟锁屏/防黑屏")
+        self._thread_on = _win_thread_execution_state(True)
+        if not self._timer.isActive():
+            self._timer.start()
+        write_startup_log(
+            "防休眠开启：需求=%s power_request=%s thread_state=%s"
+            % (",".join(self.wants()), self._handle is not None, self._thread_on))
+
+    def _stop(self):
+        self._timer.stop()
+        if self._handle is not None:
+            _win_power_request_end(self._handle)
+            self._handle = None
+        if platform.system() == "Windows":
+            _win_thread_execution_state(False)
+            self._thread_on = False
+            write_startup_log("防休眠关闭：剩余需求=%s" % (",".join(self.wants()) or "无"))
+
+    def _reassert(self):
+        """定时重申：防住任何一次外部 SetThreadExecutionState 把线程状态清掉。"""
+        if not self._wants:
+            self._timer.stop()
+            return
+        if platform.system() != "Windows":
+            return
+        if self._handle is None:
+            self._handle = _win_power_request_begin("系统工具箱：模拟锁屏/防黑屏")
+        self._thread_on = _win_thread_execution_state(True)
+
+
+_AWAKE_GUARD = None
+
+
+def system_awake_guard():
+    global _AWAKE_GUARD
+    if _AWAKE_GUARD is None:
+        _AWAKE_GUARD = SystemAwakeGuard()
+    return _AWAKE_GUARD
+
+
 class LockScreenController(QObject):
     """把所有屏幕铺满模拟锁屏，同时按住系统不休眠。"""
 
@@ -7420,17 +7583,9 @@ class LockScreenController(QObject):
 
     @staticmethod
     def _keep_awake_windows(active):
-        """Windows 没有 caffeinate，改用 SetThreadExecutionState 按住显示与系统。"""
+        """Windows 走 SystemAwakeGuard：PowerRequest 句柄级按住系统与显示。"""
         try:
-            import ctypes
-
-            ES_CONTINUOUS = 0x80000000
-            ES_SYSTEM_REQUIRED = 0x00000001
-            ES_DISPLAY_REQUIRED = 0x00000002
-            flags = ES_CONTINUOUS
-            if active:
-                flags |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-            ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+            system_awake_guard().set_want("lock", bool(active))
         except Exception:
             pass
 
@@ -19352,14 +19507,8 @@ class ToolboxWindow(QMainWindow):
                     self._caffeinate = None
                     forget_awake_process()
             elif platform.system() == "Windows":
-                import ctypes
-                ES_CONTINUOUS = 0x80000000
-                ES_SYSTEM_REQUIRED = 0x00000001
-                ES_DISPLAY_REQUIRED = 0x00000002
-                state = ES_CONTINUOUS
-                if active:
-                    state |= ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-                ctypes.windll.kernel32.SetThreadExecutionState(state)
+                # 走统一闸门：和「模拟锁屏」的那一路需求合并，互不覆盖
+                system_awake_guard().set_want("awake", bool(active))
         except Exception as e:
             self._awake_on = False
             from PyQt5.QtWidgets import QMessageBox
