@@ -1,39 +1,39 @@
 {
-  "version": "1.0.94",
-  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/Toolbox-macos.zip",
-  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/Toolbox-windows.zip",
-  "changelog": "v1.0.94",
+  "version": "1.0.96",
+  "mac_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/Toolbox-macos.zip",
+  "win_url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/Toolbox-windows.zip",
+  "changelog": "v1.0.96: 模拟锁屏改为进程级电源请求，锁屏期间系统不再待机休眠",
   "ocr_runtime": {
-    "version": "1.0.94",
+    "version": "1.0.96",
     "windows": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-windows.zip",
-      "sha256": "0d3fcc314a2d13785302484ecc562e4346fcfceca975ef37de86559ed6f4390c",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-windows.zip",
+      "sha256": "1c63323d4195c56196269f4e3f160defa632ae6a280d93245b95f12e78d67abd",
       "size": 96625885
     },
     "windows_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-windows.zip",
-      "sha256": "0d3fcc314a2d13785302484ecc562e4346fcfceca975ef37de86559ed6f4390c",
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-windows.zip",
+      "sha256": "1c63323d4195c56196269f4e3f160defa632ae6a280d93245b95f12e78d67abd",
       "size": 96625885
     },
     "windows_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-windows-312.zip",
-      "sha256": "aac54869b98503b1389b69cf734db7390fda675eb9f0432adfb6a6bcb42a189a",
-      "size": 96551013
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-windows-312.zip",
+      "sha256": "4c54b412806608999f3eb97b9a27ca14dd9d0f99b55d9dc58479f532e5f274a3",
+      "size": 97898524
     },
     "macos": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-macos.zip",
-      "sha256": "ff8a3b34b1f0d590a5a520acc012c776f4a8366eba5181f2cb40477e0dda089c",
-      "size": 83252139
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-macos.zip",
+      "sha256": "550090faa1ffbf809e1b1e90e08be849ed2411162640bea72672cc9dfa457cc5",
+      "size": 83252136
     },
     "macos_3_11": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-macos.zip",
-      "sha256": "ff8a3b34b1f0d590a5a520acc012c776f4a8366eba5181f2cb40477e0dda089c",
-      "size": 83252139
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-macos.zip",
+      "sha256": "550090faa1ffbf809e1b1e90e08be849ed2411162640bea72672cc9dfa457cc5",
+      "size": 83252136
     },
     "macos_3_12": {
-      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.94/ocr-runtime-macos-312.zip",
-      "sha256": "c954627b3426efbe9e3d6a783dba49cfe8a118c01930ef4c5d3280976edd7cc5",
-      "size": 83240882
+      "url": "https://pub-6df008c7dbb144a0bb95061716d54ce4.r2.dev/releases/v1.0.96/ocr-runtime-macos-312.zip",
+      "sha256": "6810df87d12cf4d02aaeefdc3cfe04b69e9cda246fc6b9029f5cd99d7ff9b584",
+      "size": 83240879
     }
   }
 }
