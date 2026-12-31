@@ -208,6 +208,53 @@ class ReminderKitTest(unittest.TestCase):
         self.assertEqual(reminderkit.reminder_upcoming(rule, saturday),
                          QDateTime(2026, 11, 23, 9, 0, 0))  # 周一
 
+    def test_month_end_follows_calendar(self):
+        from PyQt5.QtCore import QDateTime
+        rule = {"time": "09:00", "repeat": reminderkit.REPEAT_MONTH_END}
+        # 12 月：月末 31 号
+        now = QDateTime(2026, 12, 15, 10, 0, 0)
+        self.assertEqual(reminderkit.reminder_upcoming(rule, now),
+                         QDateTime(2026, 12, 31, 9, 0, 0))
+        # 1 月里看：2 月月末是 28 号（平年）
+        jan = QDateTime(2027, 1, 5, 10, 0, 0)
+        self.assertEqual(reminderkit.reminder_upcoming(rule, jan),
+                         QDateTime(2027, 1, 31, 9, 0, 0))
+        after_jan_end = QDateTime(2027, 1, 31, 10, 0, 0)
+        self.assertEqual(reminderkit.reminder_upcoming(rule, after_jan_end),
+                         QDateTime(2027, 2, 28, 9, 0, 0))
+        # 4 月月末 30 号；当月最后一天已过点，occurrence 应给当天
+        apr = QDateTime(2027, 4, 30, 10, 0, 0)
+        self.assertEqual(reminderkit.reminder_occurrence(rule, apr),
+                         QDateTime(2027, 4, 30, 9, 0, 0))
+        self.assertEqual(reminderkit.reminder_upcoming(rule, apr),
+                         QDateTime(2027, 5, 31, 9, 0, 0))
+        # 闰年 2 月 29 号
+        leap = QDateTime(2028, 2, 1, 10, 0, 0)
+        self.assertEqual(reminderkit.reminder_upcoming(rule, leap),
+                         QDateTime(2028, 2, 29, 9, 0, 0))
+
+    def test_interval_months_by_month_end(self):
+        from PyQt5.QtCore import QDateTime
+        rule = {"time": "09:00", "repeat": reminderkit.REPEAT_INTERVAL,
+                "every": 2, "unit": "月", "anchor": "2026-01-15", "by_month_end": True}
+        now = QDateTime(2026, 2, 5, 10, 0, 0)
+        self.assertTrue(reminderkit.interval_month_end(rule))
+        self.assertEqual(reminderkit.reminder_occurrence(rule, now),
+                         QDateTime(2026, 1, 31, 9, 0, 0))
+        self.assertEqual(reminderkit.reminder_upcoming(rule, now),
+                         QDateTime(2026, 3, 31, 9, 0, 0))
+        # 单位不是月时该标记不生效
+        days = {"time": "09:00", "repeat": reminderkit.REPEAT_INTERVAL,
+                "every": 2, "unit": "天", "anchor": "2026-01-15", "by_month_end": True}
+        self.assertFalse(reminderkit.interval_month_end(days))
+        self.assertEqual(reminderkit.reminder_upcoming(days, now),
+                         QDateTime(2026, 2, 6, 9, 0, 0))
+        # 不勾月末仍按起算日的几号走
+        plain = dict(rule)
+        plain.pop("by_month_end")
+        self.assertEqual(reminderkit.reminder_upcoming(plain, now),
+                         QDateTime(2026, 3, 15, 9, 0, 0))
+
     def test_interval_days(self):
         from PyQt5.QtCore import QDateTime
         rule = {"time": "09:00", "repeat": reminderkit.REPEAT_INTERVAL,

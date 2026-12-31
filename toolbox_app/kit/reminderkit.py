@@ -11,11 +11,12 @@ from PyQt5.QtCore import QDate, QDateTime, QTime
 REMINDERS_PATH = os.path.join(os.path.expanduser("~"), ".personal_toolbox", "reminders.json")
 REPEAT_DAILY = "每天"
 REPEAT_WEEKDAY = "工作日"
+REPEAT_MONTH_END = "每月最后一天"
 REPEAT_ONCE = "仅一次"
 # 间隔重复：每 every 天/周/月，从 anchor 那天起算（anchor 就是第一班）。
 REPEAT_INTERVAL = "间隔重复"
 UNIT_CHOICES = ("天", "周", "月")
-REPEAT_CHOICES = (REPEAT_DAILY, REPEAT_WEEKDAY, REPEAT_INTERVAL, REPEAT_ONCE)
+REPEAT_CHOICES = (REPEAT_DAILY, REPEAT_WEEKDAY, REPEAT_MONTH_END, REPEAT_INTERVAL, REPEAT_ONCE)
 INTERVAL_MAX = 12
 WEEKDAY_NAMES = ("", "周一", "周二", "周三", "周四", "周五", "周六", "周日")
 SNOOZE_MINUTES = 10
@@ -47,14 +48,24 @@ def interval_fields(rule):
     return anchor, every, unit
 
 
-def _interval_date(anchor, every, unit, index):
-    """第 index 班（index>=0）的日期；月按日历偏移算，遇小月钳到月末。"""
+def interval_month_end(rule):
+    """间隔规则是否按「月末」起算（只有单位为月时才有意义）。"""
+    return (rule.get("unit") or "天") == "月" and bool(rule.get("by_month_end"))
+
+
+def _interval_date(anchor, every, unit, index, by_month_end=False):
+    """第 index 班（index>=0）的日期；月按日历偏移算，遇小月钳到月末。
+
+    by_month_end 时「月」不再看起算日的几号，每班都落在该月最后一天。
+    """
     if unit == "周":
         return anchor.addDays(index * every * 7)
     if unit == "月":
         months = index * every
         year = anchor.year() + (anchor.month() - 1 + months) // 12
         month = (anchor.month() - 1 + months) % 12 + 1
+        if by_month_end:
+            return QDate(year, month, QDate(year, month, 1).daysInMonth())
         day = min(anchor.day(), QDate(year, month, 1).daysInMonth())
         return QDate(year, month, day)
     return anchor.addDays(index * every)
@@ -69,7 +80,7 @@ def _interval_index(anchor, every, unit, day):
     return anchor.daysTo(day) // step
 
 
-def interval_points(anchor, every, unit, time_text, after, count=3):
+def interval_points(anchor, every, unit, time_text, after, count=3, by_month_end=False):
     """从 after 之后算起，往后 count 个触发时刻（用于表单里预览）。"""
     if not _hhmm_valid(time_text):
         return []
@@ -78,12 +89,12 @@ def interval_points(anchor, every, unit, time_text, after, count=3):
     index = _interval_index(anchor, every, unit, after.date())
     if index < 0:
         index = 0
-    occ = QDateTime(_interval_date(anchor, every, unit, index), QTime(hh, mm))
+    occ = QDateTime(_interval_date(anchor, every, unit, index, by_month_end), QTime(hh, mm))
     while len(pts) < count:
         if occ > after:
             pts.append(occ)
         index += 1
-        occ = QDateTime(_interval_date(anchor, every, unit, index), QTime(hh, mm))
+        occ = QDateTime(_interval_date(anchor, every, unit, index, by_month_end), QTime(hh, mm))
         if index > 400:       # 兜底，避免异常字段把循环拖死
             break
     return pts
@@ -117,6 +128,11 @@ def save_reminders(state):
         pass
 
 
+def month_last_day(date):
+    """date 所在月份的最后一天：28/29/30/31 随月份自动变。"""
+    return QDate(date.year(), date.month(), QDate(date.year(), date.month(), 1).daysInMonth())
+
+
 def reminder_occurrence(rule, now):
     """规则在 now 之前最近一次的触发时刻；还没到点返回 None。"""
     if not _hhmm_valid(rule.get("time")):
@@ -128,12 +144,20 @@ def reminder_occurrence(rule, now):
         if fields is None:
             return None
         anchor, every, unit = fields
+        by_end = interval_month_end(rule)
         index = _interval_index(anchor, every, unit, now.date())
         while index >= 0:
-            occ = QDateTime(_interval_date(anchor, every, unit, index), QTime(hh, mm))
+            occ = QDateTime(_interval_date(anchor, every, unit, index, by_end), QTime(hh, mm))
             if occ <= now:
                 return occ
             index -= 1
+        return None
+    if repeat == REPEAT_MONTH_END:
+        # 本月最后一天还没到，就退回上月最后一天
+        for back in (0, 1):
+            occ = QDateTime(month_last_day(now.date().addMonths(-back)), QTime(hh, mm))
+            if occ <= now:
+                return occ
         return None
     if repeat == REPEAT_ONCE:
         day = QDate.fromString(rule.get("date", ""), "yyyy-MM-dd")
@@ -162,12 +186,20 @@ def reminder_upcoming(rule, now):
         if fields is None:
             return None
         anchor, every, unit = fields
+        by_end = interval_month_end(rule)
         index = max(0, _interval_index(anchor, every, unit, now.date()))
         for _ in range(3):
-            occ = QDateTime(_interval_date(anchor, every, unit, index), QTime(hh, mm))
+            occ = QDateTime(_interval_date(anchor, every, unit, index, by_end), QTime(hh, mm))
             if occ > now:
                 return occ
             index += 1
+        return None
+    if repeat == REPEAT_MONTH_END:
+        # 本月最后一天还没到就用本月，否则顺延到下月最后一天
+        for ahead in (0, 1):
+            occ = QDateTime(month_last_day(now.date().addMonths(ahead)), QTime(hh, mm))
+            if occ > now:
+                return occ
         return None
     if repeat == REPEAT_ONCE:
         day = QDate.fromString(rule.get("date", ""), "yyyy-MM-dd")

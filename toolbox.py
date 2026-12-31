@@ -166,8 +166,10 @@ from toolbox_app.kit.s3kit import (
 from toolbox_app.constants import S3_SETTINGS_PATH
 from toolbox_app.kit.reminderkit import (
     REPEAT_CHOICES, REPEAT_DAILY, REPEAT_ONCE, REPEAT_WEEKDAY, REPEAT_INTERVAL,
+    REPEAT_MONTH_END,
     UNIT_CHOICES, INTERVAL_MAX, SNOOZE_MINUTES, MISSED_QUIET_SECONDS,
     load_reminders, save_reminders, interval_fields, interval_points,
+    interval_month_end,
     reminder_occurrence, reminder_upcoming, next_reminder, reminder_when_text,
 )
 from toolbox_app.kit.envkit import (
@@ -15653,6 +15655,8 @@ def reminder_repeat_label(rule):
         if fields is None:
             return REPEAT_INTERVAL
         anchor, every, unit = fields
+        if unit == "月" and rule.get("by_month_end"):
+            return "每 %d 月 · 月末" % every
         return "每 %d %s · 自 %s" % (every, unit, anchor.toString("MM-dd"))
     if repeat == REPEAT_ONCE:
         day = QDate.fromString(rule.get("date", ""), "yyyy-MM-dd")
@@ -16498,7 +16502,7 @@ class ReminderWindow(QMainWindow):
         self.repeat_input = QComboBox()
         self.repeat_input.addItems(REPEAT_CHOICES)
         self.repeat_input.setCurrentText(REPEAT_WEEKDAY)
-        self.repeat_input.setFixedSize(96, 32)
+        self.repeat_input.setFixedSize(124, 32)
         self.repeat_input.setStyleSheet(_combo_style())
         row.addWidget(self.repeat_input)
         row.addSpacing(8)
@@ -16554,6 +16558,13 @@ class ReminderWindow(QMainWindow):
         self.anchor_input.setStyleSheet(_lineedit_style().replace("QLineEdit", "QDateEdit"))
         interval_row.addWidget(self.anchor_input)
         interval_row.addSpacing(8)
+        self.month_end_box = QCheckBox("按月末")
+        self.month_end_box.setStyleSheet("QCheckBox { color: #5F6368; font-size: 12px; }")
+        self.month_end_box.setToolTip("不看到起算日是几号，每班都落在当月最后一天")
+        self.month_end_box.toggled.connect(self._update_interval_preview)
+        self.month_end_box.hide()
+        interval_row.addWidget(self.month_end_box)
+        interval_row.addSpacing(8)
         self.preview_label = QLabel("")
         self.preview_label.setStyleSheet("color: #57606A; font-size: 12px;")
         interval_row.addWidget(self.preview_label, 1)
@@ -16561,6 +16572,7 @@ class ReminderWindow(QMainWindow):
         form.addWidget(self.interval_card)
 
         self.repeat_input.currentTextChanged.connect(self._sync_repeat_fields)
+        self.unit_input.currentIndexChanged.connect(self._on_unit_changed)
         self.every_input.valueChanged.connect(lambda _: self._update_interval_preview())
         self.unit_input.currentTextChanged.connect(lambda _: self._update_interval_preview())
         self.anchor_input.dateChanged.connect(lambda _: self._update_interval_preview())
@@ -16654,9 +16666,21 @@ class ReminderWindow(QMainWindow):
         self.date_label.setVisible(once)
         self.date_input.setVisible(once)
         self.interval_card.setVisible(interval)
+        if interval:
+            self.month_end_box.setVisible(self.unit_input.currentText() == "月")
         if once and QDateTime(self.date_input.date(), self.time_input.time()) <= QDateTime.currentDateTime():
             self.date_input.setDate(QDate.currentDate().addDays(1))
         self._update_interval_preview()
+
+    def _on_unit_changed(self):
+        # 只有「月」才谈得上月末
+        show = (self.repeat_input.currentText() == REPEAT_INTERVAL
+                and self.unit_input.currentText() == "月")
+        self.month_end_box.setVisible(show)
+        self._update_interval_preview()
+
+    def _interval_by_month_end(self):
+        return self.unit_input.currentText() == "月" and self.month_end_box.isChecked()
 
     def _update_interval_preview(self):
         if self.repeat_input.currentText() != REPEAT_INTERVAL:
@@ -16665,7 +16689,8 @@ class ReminderWindow(QMainWindow):
         points = interval_points(self.anchor_input.date(), self.every_input.value(),
                                  self.unit_input.currentText(),
                                  self.time_input.time().toString("HH:mm"),
-                                 QDateTime.currentDateTime(), 3)
+                                 QDateTime.currentDateTime(), 3,
+                                 self._interval_by_month_end())
         if not points:
             self.preview_label.setText("起算日之后才会有提醒")
             return
@@ -16714,6 +16739,7 @@ class ReminderWindow(QMainWindow):
                 self.anchor_input.setDate(anchor)
                 self.every_input.setValue(every)
                 self.unit_input.setCurrentText(unit)
+                self.month_end_box.setChecked(bool(rule.get("by_month_end")))
         self.form_title.setText("修改提醒")
         self.add_btn.setText("保存修改")
         self.cancel_btn.setVisible(True)
@@ -16731,6 +16757,7 @@ class ReminderWindow(QMainWindow):
         self.every_input.setValue(2)
         self.unit_input.setCurrentText(UNIT_CHOICES[0])
         self.anchor_input.setDate(QDate.currentDate())
+        self.month_end_box.setChecked(False)
 
     def submit_rule(self):
         """新建或保存修改：同一套校验，修改时跳过自己那条的重复检查。"""
@@ -16752,6 +16779,7 @@ class ReminderWindow(QMainWindow):
             rule["every"] = int(self.every_input.value())
             rule["unit"] = self.unit_input.currentText()
             rule["anchor"] = self.anchor_input.date().toString("yyyy-MM-dd")
+            rule["by_month_end"] = self._interval_by_month_end()
             if reminder_upcoming(rule, QDateTime.currentDateTime()) is None:
                 self._form_error("这组间隔算不出下次提醒，请检查间隔和起算日")
                 return
@@ -16761,9 +16789,12 @@ class ReminderWindow(QMainWindow):
         for i, other in enumerate(rules):
             if editing is not None and i == editing:
                 continue
-            if all(other.get(k) == rule.get(k) for k in same):
-                self._form_error("已经有一条相同的提醒")
-                return
+            if not all(other.get(k) == rule.get(k) for k in same):
+                continue
+            if bool(other.get("by_month_end")) != bool(rule.get("by_month_end")):
+                continue
+            self._form_error("已经有一条相同的提醒")
+            return
 
         now = QDateTime.currentDateTime()
         if editing is not None and 0 <= editing < len(rules):
@@ -16778,6 +16809,7 @@ class ReminderWindow(QMainWindow):
                 target.pop("every", None)
                 target.pop("unit", None)
                 target.pop("anchor", None)
+                target.pop("by_month_end", None)
             target["enabled"] = enabled
             occ = reminder_occurrence(target, now)
             if occ is None:
