@@ -14505,6 +14505,9 @@ class ClipboardHistoryWindow(QMainWindow):
     MAX_ITEMS = 300          # 最多保留多少条
     INLINE_LIMIT = 4000      # 文字超过这个长度就单独存文件，历史索引保持轻量
     PREVIEW_LIMIT = 200000   # 预览区最多灌这么多字符，再长会拖慢界面
+    TOTAL_LIMIT_MB = 50      # 图片 / 长文本附件目录的总大小上限
+    RETENTION_CHOICES = ((3, "3 天"), (7, "7 天"), (30, "30 天"), (0, "永久"))
+    DEFAULT_RETENTION_DAYS = 7
 
     def __init__(self):
         super().__init__()
@@ -14523,9 +14526,17 @@ class ClipboardHistoryWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(800)
         self._save_timer.timeout.connect(self.save)
+        self.retention_days = self._load_retention()
         self.init_ui()
         self.load()
+        if self._prune_expired():
+            self.save()
         self.refresh_list()
+        # 窗口常驻托盘时也按时淘汰过期记录
+        self._prune_timer = QTimer(self)
+        self._prune_timer.setInterval(30 * 60 * 1000)
+        self._prune_timer.timeout.connect(self._on_prune_timer)
+        self._prune_timer.start()
         QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
         self._last_seq = clipboard_sequence()
         # 「翻译选中文字」会临时借一次剪贴板，期间不要把它记进历史
@@ -14551,6 +14562,16 @@ class ClipboardHistoryWindow(QMainWindow):
         self.search_input.setPlaceholderText("搜索文字内容")
         self.search_input.setStyleSheet(_lineedit_style())
         self.search_input.textChanged.connect(self.refresh_list)
+        self.retention_box = QComboBox()
+        self.retention_box.setStyleSheet(
+            "QComboBox { border: 1px solid #E0E0E0; border-radius: 4px; padding: 2px 6px;"
+            " color: #3C4043; font-size: 12px; background: #FFFFFF; }")
+        self.retention_box.setFixedHeight(28)
+        for days, label in self.RETENTION_CHOICES:
+            self.retention_box.addItem("保留 " + label, days)
+        saved_index = self.retention_box.findData(self.retention_days)
+        self.retention_box.setCurrentIndex(saved_index if saved_index >= 0 else 1)
+        self.retention_box.currentIndexChanged.connect(self._on_retention_changed)
         self.pause_box = QCheckBox("暂停记录")
         self.pause_box.setStyleSheet("QCheckBox { color: #5F6368; font-size: 12px; }")
         clear_btn = QPushButton("清空")
@@ -14558,6 +14579,7 @@ class ClipboardHistoryWindow(QMainWindow):
         clear_btn.setFixedHeight(28)
         clear_btn.clicked.connect(self.clear_all)
         top.addWidget(self.search_input, 1)
+        top.addWidget(self.retention_box)
         top.addWidget(self.pause_box)
         top.addWidget(clear_btn)
         layout.addLayout(top)
@@ -14760,6 +14782,7 @@ class ClipboardHistoryWindow(QMainWindow):
         del self.items[self.MAX_ITEMS:]
         for old in dropped:
             self._drop_files(old)
+        self._prune_expired()   # 顺带淘汰过期条目与超出容量上限的附件
         self.refresh_list()
         if self.rows:
             self.list.setCurrentRow(0)
@@ -14773,6 +14796,96 @@ class ClipboardHistoryWindow(QMainWindow):
             os.remove(self._entry_path(entry))
         except OSError:
             pass
+
+    # ---------- 保留策略 ----------
+    def _retention_path(self):
+        return os.path.join(os.path.dirname(self.index_path), "clipboard_retention.json")
+
+    def _load_retention(self):
+        """读用户选过的保留天数，缺失或非法时用默认值。"""
+        valid = [days for days, _ in self.RETENTION_CHOICES]
+        try:
+            with open(self._retention_path(), "r", encoding="utf-8") as f:
+                days = int(json.load(f).get("days", self.DEFAULT_RETENTION_DAYS))
+            if days in valid:
+                return days
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return self.DEFAULT_RETENTION_DAYS
+
+    def _save_retention(self):
+        try:
+            os.makedirs(os.path.dirname(self._retention_path()), exist_ok=True)
+            _write_text(self._retention_path(), json.dumps({"days": int(self.retention_days)}))
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _on_retention_changed(self):
+        days = self.retention_box.currentData()
+        if days is None:
+            return
+        self.retention_days = int(days)
+        self._save_retention()
+        if self._prune_expired():
+            self.save()
+        self.refresh_list()
+
+    def _on_prune_timer(self):
+        if self._prune_expired():
+            self.save()
+            self.refresh_list()
+
+    def _prune_expired(self):
+        """按保留天数 + 附件容量上限淘汰旧记录；返回是否有条目被删。"""
+        changed = False
+        if self.retention_days and self.retention_days > 0:
+            cutoff = time.time() - self.retention_days * 86400
+            kept = []
+            for entry in self.items:
+                try:
+                    ts = float(entry.get("ts") or 0)
+                except (TypeError, ValueError):
+                    ts = 0.0
+                if ts and ts < cutoff:
+                    self._drop_files(entry)
+                    changed = True
+                else:
+                    kept.append(entry)
+            self.items = kept
+        if self._prune_by_size():
+            changed = True
+        return changed
+
+    def _prune_by_size(self):
+        """附件（图片、长文本）总大小超限时，从最旧的开始删。"""
+        limit = self.TOTAL_LIMIT_MB * 1024 * 1024
+        sizes = []
+        total = 0
+        for entry in self.items:
+            size = 0
+            if entry.get("file"):
+                try:
+                    size = os.path.getsize(self._entry_path(entry))
+                except OSError:
+                    size = 0
+            sizes.append(size)
+            total += size
+        if total <= limit:
+            return False
+        kept = []
+        changed = False
+        for index in range(len(self.items) - 1, -1, -1):
+            # items 最新在前，从尾部（最旧）开始砍
+            if total > limit:
+                self._drop_files(self.items[index])
+                total -= sizes[index]
+                changed = True
+            else:
+                kept.append(self.items[index])
+        if changed:
+            kept.reverse()
+            self.items = kept
+        return changed
 
     # ---------- 列表 ----------
     def refresh_list(self):
@@ -15367,7 +15480,7 @@ TOOL_TIPS = {
     "网络诊断": "页签：Ping 测试 / 路由追踪 / DNS 查询 / 端口扫描 / 网络测速 · 目标地址跨页签同步",
     "剪贴板": "功能：记录复制过的文字和图片 · 搜索 · 预览（文字 / 图片）· 一键复制回去 · 删除 / 清空 · 可暂停记录",
     "进程管理": "功能：进程列表 · 按名称/PID/窗口标题搜索 · 按端口过滤 · 结束进程",
-    "配置": "页签：环境变量 / 进程内变量 / Git 配置 / 镜像源 / SSH 密钥 / SSH 主机 / 显示开关",
+    "配置": "页签：环境变量 / 进程内变量 / Git 配置 / 镜像源 / SSH 密钥 / SSH 主机",
     "JSON 格式化": "功能：多标签各自独立输入与结果 · 结果可折叠树 · 双击标签重命名 · 结果逐行右键复制 · 压缩 / 转义 / 中文符号转英文",
     "翻译": "功能：原文/译文对照 · 目标语言可选（自动判断方向）· 剪贴板条目右键「翻译这条」· 全局快捷键翻剪贴板 · 结果可复制 · 接 DeepSeek / 豆包 / OpenAI 兼容接口，Key 只存本机",
     "数据格式": "页签：XML / JSON ↔ YAML · 格式化 · 校验 · 转换",
